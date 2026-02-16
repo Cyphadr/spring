@@ -56,6 +56,7 @@ const fonts = [
 const contentPresets = ["家庭团圆", "事业顺利", "学业进步", "财运亨通", "健康平安", "万事如意"];
 const stylePresets = ["传统", "新潮", "搞笑", "国风雅致", "热血", "轻松治愈"];
 const HORIZONTAL_WORD_COUNT = 4;
+const LAST_COUPLET_STORAGE_KEY = "spring-couplet:last-generated";
 
 /* ---- Lunar Date Helper ---- */
 function getLunarDateString() {
@@ -731,30 +732,92 @@ async function tryGenerate(isRegenerate) {
   state.isGenerating = true;
   renderGeneratePage();
 
+  var previousCouplet = snapshotCurrentCouplet();
+  var avoidCouplet = getLastGeneratedCoupletFromStorage(state.wordCount);
   var generated = null;
   var didGenerate = false;
   var usedFallback = false;
   var fallbackReason = "";
+  var apiError = null;
   try {
-    try {
-      generated = await requestCoupletFromApi({
-        content_prompt: contentPrompt,
-        style_prompt: stylePrompt,
-        word_count: state.wordCount,
-        locked_parts: lockedParts,
-        regenerate: !!isRegenerate
-      });
-    } catch (error) {
+    var maxApiAttempts = isRegenerate ? 3 : 4;
+    for (var apiAttempt = 1; apiAttempt <= maxApiAttempts; apiAttempt += 1) {
+      try {
+        var candidate = await requestCoupletFromApi({
+          content_prompt: contentPrompt,
+          style_prompt: stylePrompt,
+          word_count: state.wordCount,
+          locked_parts: lockedParts,
+          regenerate: !!isRegenerate,
+          previous_couplet: previousCouplet || undefined,
+          avoid_couplet: avoidCouplet || undefined,
+          request_seed: buildRequestSeed(contentPrompt, stylePrompt, apiAttempt, !!isRegenerate)
+        });
+
+        var balanceCheck = isCoupletBalanced(candidate.upper, candidate.lower, state.wordCount);
+        if (!balanceCheck.ok) {
+          apiError = new Error("couplet_balance_not_good");
+          apiError.apiMessage = "AI 结果对仗工整度不足，已自动重试。";
+          if (apiAttempt < maxApiAttempts) continue;
+          break;
+        }
+        if (isRegenerate && previousCouplet && !isGenerationDiverseEnough(previousCouplet, candidate, lockedParts, state.wordCount)) {
+          apiError = new Error("regenerate_too_similar");
+          apiError.apiMessage = "AI 重生成结果与上一版差异不足，已自动重试。";
+          if (apiAttempt < maxApiAttempts) continue;
+          break;
+        }
+        if (isDuplicateAgainstRecent(candidate, previousCouplet, avoidCouplet, lockedParts)) {
+          apiError = new Error("generation_duplicated_recent");
+          apiError.apiMessage = "AI 结果与最近一次重复，已自动重试。";
+          if (apiAttempt < maxApiAttempts) continue;
+          break;
+        }
+        generated = candidate;
+        apiError = null;
+        break;
+      } catch (error) {
+        apiError = error;
+        if (apiAttempt < maxApiAttempts && canRetryApiGenerate(error)) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!generated) {
       usedFallback = true;
-      fallbackReason = formatApiErrorMessage(error);
-      generated = generateCouplet(contentPrompt, state.wordCount, stylePrompt, lockedParts, isRegenerate ? 2 : 1);
+      fallbackReason = formatApiErrorMessage(apiError);
+      generated = generateLocalCoupletWithRetries(
+        contentPrompt,
+        state.wordCount,
+        stylePrompt,
+        lockedParts,
+        !!isRegenerate,
+        previousCouplet,
+        avoidCouplet
+      );
     }
 
     var invalidUpper = !lockedParts.upper && (!generated.upper || countChars(generated.upper) !== state.wordCount);
     var invalidLower = !lockedParts.lower && (!generated.lower || countChars(generated.lower) !== state.wordCount);
     var invalidHorizontal = !lockedParts.horizontal && (!generated.horizontal || countChars(generated.horizontal) !== HORIZONTAL_WORD_COUNT);
-    if (!generated || invalidUpper || invalidLower || invalidHorizontal) {
-      generated = generateCouplet(contentPrompt, state.wordCount, stylePrompt, lockedParts, 3);
+    var invalidBalance = generated ? !isCoupletBalanced(generated.upper, generated.lower, state.wordCount).ok : true;
+    var invalidDuplicate = generated ? isDuplicateAgainstRecent(generated, previousCouplet, avoidCouplet, lockedParts) : true;
+    if (!generated || invalidUpper || invalidLower || invalidHorizontal || invalidBalance || invalidDuplicate) {
+      if (!usedFallback) {
+        usedFallback = true;
+        fallbackReason = fallbackReason || "AI 结果质量校验未通过，已切换本地生成。";
+      }
+      generated = generateLocalCoupletWithRetries(
+        contentPrompt,
+        state.wordCount,
+        stylePrompt,
+        lockedParts,
+        !!isRegenerate,
+        previousCouplet,
+        avoidCouplet
+      );
     }
 
     state.couplet = {
@@ -767,6 +830,7 @@ async function tryGenerate(isRegenerate) {
       source: usedFallback ? "local_fallback" : "ai",
       fallbackReason: fallbackReason
     };
+    saveLastGeneratedCoupletToStorage(state.couplet);
     didGenerate = true;
   } finally {
     state.isGenerating = false;
@@ -781,9 +845,190 @@ async function tryGenerate(isRegenerate) {
 function formatApiErrorMessage(error) {
   if (!error) return "AI 请求失败";
   if (error.apiMessage) return String(error.apiMessage);
+  if (error.message === "couplet_balance_not_good") return "生成结果对仗工整度不足";
+  if (error.message === "generation_duplicated_recent") return "生成结果与最近一次重复";
+  if (error.message === "regenerate_too_similar") return "重生成结果与上一版差异不足";
+  if (error.status === 409) return "重生成结果与上一版过于相似";
   if (error.status === 501) return "AI 未配置（请设置 DEEPSEEK_API_KEY）";
   if (error.name === "AbortError") return "AI 请求超时";
   return String(error.message || "AI 请求失败");
+}
+
+function snapshotCurrentCouplet() {
+  if (!state.couplet) return null;
+  return {
+    upper: String(state.couplet.upper || ""),
+    lower: String(state.couplet.lower || ""),
+    horizontal: String(state.couplet.horizontal || "")
+  };
+}
+
+function buildRequestSeed(contentPrompt, stylePrompt, attempt, isRegenerate) {
+  var mode = isRegenerate ? "regen" : "generate";
+  var raw = mode + "|" + String(Date.now()) + "|" + Math.random().toString(36).slice(2, 10) + "|" + String(attempt || 1) + "|" + contentPrompt + "|" + stylePrompt;
+  return String(Math.abs(hashCode(raw)));
+}
+
+function canRetryApiGenerate(error) {
+  if (!error) return false;
+  if (error.name === "AbortError") return true;
+  if (error.status === 409) return true;
+  if (error.status === 400 || error.status === 413 || error.status === 501) return false;
+  if (typeof error.status === "number" && error.status >= 500) return true;
+  return false;
+}
+
+function generateLocalCoupletWithRetries(contentPrompt, count, stylePrompt, lockedParts, isRegenerate, previousCouplet, avoidCouplet) {
+  var attempts = isRegenerate ? 8 : 4;
+  var candidate = null;
+  for (var i = 1; i <= attempts; i += 1) {
+    candidate = generateCouplet(contentPrompt, count, stylePrompt, lockedParts, buildLocalSalt(isRegenerate, i));
+    var balancedOk = isCoupletBalanced(candidate.upper, candidate.lower, count).ok;
+    var diverseOk = !isRegenerate || !previousCouplet || isGenerationDiverseEnough(previousCouplet, candidate, lockedParts, count);
+    var duplicateOk = !isDuplicateAgainstRecent(candidate, previousCouplet, avoidCouplet, lockedParts);
+    if (balancedOk && diverseOk && duplicateOk) {
+      return candidate;
+    }
+  }
+  for (var extra = 1; extra <= 24; extra += 1) {
+    var fallbackCandidate = generateCouplet(contentPrompt, count, stylePrompt, lockedParts, buildLocalSalt(isRegenerate, attempts + extra));
+    if (isCoupletBalanced(fallbackCandidate.upper, fallbackCandidate.lower, count).ok &&
+      !isDuplicateAgainstRecent(fallbackCandidate, previousCouplet, avoidCouplet, lockedParts)) {
+      return fallbackCandidate;
+    }
+  }
+  return candidate || generateCouplet(contentPrompt, count, stylePrompt, lockedParts, buildLocalSalt(isRegenerate, attempts + 99));
+}
+
+function buildLocalSalt(isRegenerate, attempt) {
+  var raw = (isRegenerate ? "regen" : "generate") + "|" + String(Date.now()) + "|" + Math.random().toString(36).slice(2, 10) + "|" + String(attempt || 1);
+  return Math.abs(hashCode(raw));
+}
+
+function isGenerationDiverseEnough(previousCouplet, newCouplet, lockedParts, wordCount) {
+  if (!previousCouplet || !newCouplet) return true;
+
+  var checks = [];
+  if (!lockedParts.upper && previousCouplet.upper && newCouplet.upper) {
+    checks.push({
+      prev: previousCouplet.upper,
+      next: newCouplet.upper,
+      minDiff: Math.max(2, Math.ceil(wordCount * 0.5))
+    });
+  }
+  if (!lockedParts.lower && previousCouplet.lower && newCouplet.lower) {
+    checks.push({
+      prev: previousCouplet.lower,
+      next: newCouplet.lower,
+      minDiff: Math.max(2, Math.ceil(wordCount * 0.5))
+    });
+  }
+  if (!lockedParts.horizontal && previousCouplet.horizontal && newCouplet.horizontal) {
+    checks.push({
+      prev: previousCouplet.horizontal,
+      next: newCouplet.horizontal,
+      minDiff: 2
+    });
+  }
+
+  if (!checks.length) return true;
+  return checks.every(function (item) {
+    return countDifferentChars(item.prev, item.next) >= item.minDiff;
+  });
+}
+
+function countDifferentChars(a, b) {
+  var aChars = [...String(a || "")];
+  var bChars = [...String(b || "")];
+  var maxLen = Math.max(aChars.length, bChars.length);
+  var diff = 0;
+  for (var i = 0; i < maxLen; i += 1) {
+    if ((aChars[i] || "") !== (bChars[i] || "")) diff += 1;
+  }
+  return diff;
+}
+
+function countSamePositionChars(a, b) {
+  var aChars = [...String(a || "")];
+  var bChars = [...String(b || "")];
+  var maxLen = Math.min(aChars.length, bChars.length);
+  var same = 0;
+  for (var i = 0; i < maxLen; i += 1) {
+    if (aChars[i] === bChars[i]) same += 1;
+  }
+  return same;
+}
+
+function isCoupletBalanced(upper, lower, wordCount) {
+  var u = String(upper || "");
+  var l = String(lower || "");
+  if (!u || !l) return { ok: false, reason: "empty" };
+  if (countChars(u) !== wordCount || countChars(l) !== wordCount) return { ok: false, reason: "length_mismatch" };
+  if (u === l) return { ok: false, reason: "same_line" };
+
+  var samePos = countSamePositionChars(u, l);
+  var maxSamePos = Math.max(1, Math.floor(wordCount / 3));
+  if (samePos > maxSamePos) return { ok: false, reason: "too_many_same_position_chars" };
+
+  var uChars = [...u];
+  var lChars = [...l];
+  var edgeSame = 0;
+  if (uChars[0] === lChars[0]) edgeSame += 1;
+  if (uChars[uChars.length - 1] === lChars[lChars.length - 1]) edgeSame += 1;
+  if (edgeSame >= 2) return { ok: false, reason: "edge_chars_same" };
+
+  return { ok: true };
+}
+
+function isSameCouplet(a, b) {
+  if (!a || !b) return false;
+  return normalizeLine(a.upper) === normalizeLine(b.upper) &&
+    normalizeLine(a.lower) === normalizeLine(b.lower) &&
+    normalizeHorizontal(a.horizontal) === normalizeHorizontal(b.horizontal);
+}
+
+function hasAllPartsLocked(lockedParts) {
+  if (!lockedParts) return false;
+  return !!(lockedParts.upper && lockedParts.lower && lockedParts.horizontal);
+}
+
+function isDuplicateAgainstRecent(candidate, previousCouplet, avoidCouplet, lockedParts) {
+  if (!candidate || hasAllPartsLocked(lockedParts)) return false;
+  if (previousCouplet && isSameCouplet(previousCouplet, candidate)) return true;
+  if (avoidCouplet && isSameCouplet(avoidCouplet, candidate)) return true;
+  return false;
+}
+
+function getLastGeneratedCoupletFromStorage(wordCount) {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  try {
+    var raw = window.localStorage.getItem(LAST_COUPLET_STORAGE_KEY);
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    var upper = normalizeLine(parsed.upper || "");
+    var lower = normalizeLine(parsed.lower || "");
+    var horizontal = normalizeHorizontal(parsed.horizontal || "");
+    if (!upper || !lower || !horizontal) return null;
+    if (wordCount && (countChars(upper) !== wordCount || countChars(lower) !== wordCount)) return null;
+    if (countChars(horizontal) !== HORIZONTAL_WORD_COUNT) return null;
+    return { upper: upper, lower: lower, horizontal: horizontal };
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveLastGeneratedCoupletToStorage(couplet) {
+  if (!couplet || typeof window === "undefined" || !window.localStorage) return;
+  try {
+    var payload = {
+      upper: String(couplet.upper || ""),
+      lower: String(couplet.lower || ""),
+      horizontal: String(couplet.horizontal || ""),
+      savedAt: Date.now()
+    };
+    window.localStorage.setItem(LAST_COUPLET_STORAGE_KEY, JSON.stringify(payload));
+  } catch (e) {}
 }
 
 function getLockedPartsFromState() {
@@ -850,6 +1095,9 @@ async function requestCoupletFromApi(payload) {
     }
     if (countChars(horizontal) !== HORIZONTAL_WORD_COUNT) {
       throw new Error("invalid_payload");
+    }
+    if (!isCoupletBalanced(upper, lower, payload.word_count).ok) {
+      throw new Error("invalid_payload_balance");
     }
 
     return {

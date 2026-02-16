@@ -95,10 +95,26 @@ async function handleGenerateCouplet(req, res) {
   const contentPrompt = String(body.content_prompt || "").trim();
   const stylePrompt = String(body.style_prompt || "").trim();
   const wordCount = Number(body.word_count || 0);
+  const isRegenerate = Boolean(body.regenerate);
   const locked = body.locked_parts && typeof body.locked_parts === "object" ? body.locked_parts : {};
   const lockedUpper = String(locked.upper || "").trim();
   const lockedLower = String(locked.lower || "").trim();
   const lockedHorizontal = String(locked.horizontal || "").trim();
+  const avoid = body.avoid_couplet && typeof body.avoid_couplet === "object" ? body.avoid_couplet : {};
+  const avoidUpperRaw = sanitizeLine(avoid.upper);
+  const avoidLowerRaw = sanitizeLine(avoid.lower);
+  const avoidHorizontalRaw = sanitizeHorizontal(avoid.horizontal);
+  const avoidUpper = countChars(avoidUpperRaw) === wordCount ? avoidUpperRaw : "";
+  const avoidLower = countChars(avoidLowerRaw) === wordCount ? avoidLowerRaw : "";
+  const avoidHorizontal = countChars(avoidHorizontalRaw) === HORIZONTAL_WORD_COUNT ? avoidHorizontalRaw : "";
+  const previous = body.previous_couplet && typeof body.previous_couplet === "object" ? body.previous_couplet : {};
+  const previousUpperRaw = sanitizeLine(previous.upper);
+  const previousLowerRaw = sanitizeLine(previous.lower);
+  const previousHorizontalRaw = sanitizeHorizontal(previous.horizontal);
+  const previousUpper = countChars(previousUpperRaw) === wordCount ? previousUpperRaw : "";
+  const previousLower = countChars(previousLowerRaw) === wordCount ? previousLowerRaw : "";
+  const previousHorizontal = countChars(previousHorizontalRaw) === HORIZONTAL_WORD_COUNT ? previousHorizontalRaw : "";
+  const requestSeed = String(body.request_seed || body.regen_seed || "").trim();
 
   if (!contentPrompt) {
     sendJson(res, 400, { error: "invalid_content_prompt" });
@@ -129,18 +145,32 @@ async function handleGenerateCouplet(req, res) {
     `1) 上联必须恰好 ${wordCount} 个汉字。`,
     `2) 下联必须恰好 ${wordCount} 个汉字。`,
     `3) 横批必须恰好 ${HORIZONTAL_WORD_COUNT} 个汉字。`,
-    "4) 只输出 JSON 对象，字段为 upper/lower/horizontal/reason。"
-  ].join("\n");
+    "4) 上下联需保持基本对仗工整，结构对应且同位置重复字不要过多。",
+    "5) 只输出 JSON 对象，字段为 upper/lower/horizontal/reason。",
+    isRegenerate ? "6) 若为重新生成，未锁定部分需要与上一版形成明显差异，避免只替换个别字。" : "",
+    (previousUpper || avoidUpper) ? "7) 若给出近期文案，请避免生成完全一致结果。" : ""
+  ].filter(Boolean).join("\n");
 
   const userPrompt = [
+    `任务模式：${isRegenerate ? "重新生成" : "首次生成"}`,
+    `随机变化编号：${requestSeed || String(Date.now())}`,
     `内容提示词：${contentPrompt}`,
     `风格提示词：${stylePrompt || "（未填写）"}`,
     `风格标签：${styleTag}`,
     lockedUpper ? `保留上联（不可改）：${lockedUpper}` : "上联：需要新生成",
     lockedLower ? `保留下联（不可改）：${lockedLower}` : "下联：需要新生成",
     lockedHorizontal ? `保留横批（不可改）：${lockedHorizontal}` : "横批：需要新生成",
+    avoidUpper ? `近期上联（避免重复）：${avoidUpper}` : "",
+    avoidLower ? `近期下联（避免重复）：${avoidLower}` : "",
+    avoidHorizontal ? `近期横批（避免重复）：${avoidHorizontal}` : "",
+    previousUpper ? `上一版上联（尽量避免重复）：${previousUpper}` : "",
+    previousLower ? `上一版下联（尽量避免重复）：${previousLower}` : "",
+    previousHorizontal ? `上一版横批（尽量避免重复）：${previousHorizontal}` : "",
+    isRegenerate ? "请优先改变意象、用词和句势，让未锁定部分与上一版有显著差异。" : "",
     "请只输出 JSON，不要输出其他解释文本。"
-  ].join("\n");
+  ].filter(Boolean).join("\n");
+
+  const temperature = isRegenerate ? 1.15 : 0.98;
 
   const upstreamResponse = await fetch(AI_ENDPOINT, {
     method: "POST",
@@ -150,7 +180,7 @@ async function handleGenerateCouplet(req, res) {
     },
     body: JSON.stringify({
       model: AI_MODEL,
-      temperature: 0.8,
+      temperature: temperature,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
@@ -211,6 +241,55 @@ async function handleGenerateCouplet(req, res) {
       message: "AI 返回横批字数不符合 4 字要求，请重试。"
     });
     return;
+  }
+  const balanceCheck = checkCoupletBalance(out.upper, out.lower, wordCount);
+  if (!balanceCheck.ok) {
+    sendJson(res, 409, {
+      error: "couplet_balance_not_good",
+      message: "AI 结果对仗工整度不足，请重试。",
+      reason: balanceCheck.reason
+    });
+    return;
+  }
+  const shouldAvoidDuplicate = Boolean(avoidUpper && avoidLower && avoidHorizontal);
+  const hasPreviousFullCouplet = Boolean(previousUpper && previousLower && previousHorizontal);
+  const allPartsLocked = Boolean(lockedUpper && lockedLower && lockedHorizontal);
+  const duplicatedAgainstPrevious = hasPreviousFullCouplet && !allPartsLocked && isSameCouplet(
+    { upper: previousUpper, lower: previousLower, horizontal: previousHorizontal },
+    out
+  );
+  const duplicatedAgainstAvoid = shouldAvoidDuplicate && !allPartsLocked && isSameCouplet(
+    { upper: avoidUpper, lower: avoidLower, horizontal: avoidHorizontal },
+    out
+  );
+  if (duplicatedAgainstPrevious || duplicatedAgainstAvoid) {
+    sendJson(res, 409, {
+      error: "generation_duplicated_recent",
+      message: "本次结果与最近一次生成重复，请重试。"
+    });
+    return;
+  }
+  if (isRegenerate) {
+    const similarParts = detectSimilarPartsOnRegenerate({
+      previousUpper: previousUpper,
+      previousLower: previousLower,
+      previousHorizontal: previousHorizontal,
+      nextUpper: out.upper,
+      nextLower: out.lower,
+      nextHorizontal: out.horizontal,
+      lockedUpper: lockedUpper,
+      lockedLower: lockedLower,
+      lockedHorizontal: lockedHorizontal,
+      wordCount: wordCount
+    });
+    if (similarParts.length) {
+      sendJson(res, 409, {
+        error: "regenerate_too_similar",
+        message: "重生成结果与上一版差异不足，请再次重试。",
+        similar_parts: similarParts
+      });
+      return;
+    }
   }
 
   sendJson(res, 200, out);
@@ -277,6 +356,79 @@ function sanitizeReason(text) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 400);
+}
+
+function checkCoupletBalance(upper, lower, wordCount) {
+  const u = String(upper || "");
+  const l = String(lower || "");
+  if (!u || !l) return { ok: false, reason: "empty" };
+  if (countChars(u) !== wordCount || countChars(l) !== wordCount) return { ok: false, reason: "length_mismatch" };
+  if (u === l) return { ok: false, reason: "same_line" };
+
+  const samePos = countSamePositionChars(u, l);
+  const maxSamePos = Math.max(1, Math.floor(wordCount / 3));
+  if (samePos > maxSamePos) return { ok: false, reason: "too_many_same_position_chars" };
+
+  const uChars = [...u];
+  const lChars = [...l];
+  let edgeSame = 0;
+  if (uChars[0] === lChars[0]) edgeSame += 1;
+  if (uChars[uChars.length - 1] === lChars[lChars.length - 1]) edgeSame += 1;
+  if (edgeSame >= 2) return { ok: false, reason: "edge_chars_same" };
+
+  return { ok: true };
+}
+
+function countSamePositionChars(a, b) {
+  const aChars = [...String(a || "")];
+  const bChars = [...String(b || "")];
+  const maxLen = Math.min(aChars.length, bChars.length);
+  let same = 0;
+  for (let i = 0; i < maxLen; i += 1) {
+    if (aChars[i] === bChars[i]) same += 1;
+  }
+  return same;
+}
+
+function isSameCouplet(a, b) {
+  if (!a || !b) return false;
+  return sanitizeLine(a.upper) === sanitizeLine(b.upper) &&
+    sanitizeLine(a.lower) === sanitizeLine(b.lower) &&
+    sanitizeHorizontal(a.horizontal) === sanitizeHorizontal(b.horizontal);
+}
+
+function detectSimilarPartsOnRegenerate(opts) {
+  const similarParts = [];
+  const minCoupletDiff = Math.max(2, Math.ceil(Number(opts.wordCount || 0) * 0.5));
+
+  if (!opts.lockedUpper && opts.previousUpper && opts.nextUpper) {
+    if (countChangedChars(opts.previousUpper, opts.nextUpper) < minCoupletDiff) {
+      similarParts.push("upper");
+    }
+  }
+  if (!opts.lockedLower && opts.previousLower && opts.nextLower) {
+    if (countChangedChars(opts.previousLower, opts.nextLower) < minCoupletDiff) {
+      similarParts.push("lower");
+    }
+  }
+  if (!opts.lockedHorizontal && opts.previousHorizontal && opts.nextHorizontal) {
+    if (countChangedChars(opts.previousHorizontal, opts.nextHorizontal) < 2) {
+      similarParts.push("horizontal");
+    }
+  }
+
+  return similarParts;
+}
+
+function countChangedChars(a, b) {
+  const aChars = [...String(a || "")];
+  const bChars = [...String(b || "")];
+  const maxLen = Math.max(aChars.length, bChars.length);
+  let diff = 0;
+  for (let i = 0; i < maxLen; i += 1) {
+    if ((aChars[i] || "") !== (bChars[i] || "")) diff += 1;
+  }
+  return diff;
 }
 
 function countChars(text) {
