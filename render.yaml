@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: spring-couplet-ai
+    env: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    autoDeploy: true
+    envVars:
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: DEEPSEEK_MODEL
+        value: deepseek-chat
+      - key: AI_BASE_URL
+        value: https://api.deepseek.com
+      - key: HOST
+        value: 0.0.0.0

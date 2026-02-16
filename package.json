@@ -1,0 +1,11 @@
+{
+  "name": "spring-couplet-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Spring Festival couplet generator with AI API endpoint",
+  "scripts": {
+    "check:mojibake": "node scripts/check-mojibake.js",
+    "start": "node server.js",
+    "dev": "node server.js"
+  }
+}
